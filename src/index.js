@@ -1,80 +1,122 @@
 import { performance } from 'node:perf_hooks';
 import { stdin, stdout } from 'node:process';
-import * as readline from 'node:readline';
-import * as readlinePromises from 'node:readline/promises';
+import * as readline from 'node:readline/promises';
+import { styleText } from 'node:util';
 
-const defaultUrl = 'https://etolegko.ru/img/covers/top-50-main.jpg';
+const DEFAULT_URL = 'https://etolegko.ru/img/covers/top-50-main.jpg';
+const DEFAULT_NUMBER = 10;
+const SPEED_REFRESH_RATE = 0.02;
+const SPEED_REFRESH_OFFSET = 2;
 
-const rl = readlinePromises.createInterface({ input: stdin, output: stdout });
+const rl = readline.createInterface({ input: stdin, output: stdout });
 
-const url = await rl.question('Введите URL: ') || defaultUrl;
+const url = await rl.question('Введите URL запрашиваемого ресурса: ') || DEFAULT_URL;
 
-const n = 10;
+async function loadResource(url, onChunkProgress, onFinished) {
+	let i = 0;
+	let loaded = 0;
 
-const durations = [];
+	const startTime = performance.now();
 
-async function loadResource(url, onProgress, onLoaded) {
-	try {
-		const startTime = performance.now();
-		onProgress(startTime);
+	const response = await fetch(url);
 
-		const response = await fetch(url);
+	let chunkStartTime = startTime;
 
-		let loaded = 0;
+	for await (const chunk of response.body) {
+		loaded += chunk.byteLength;
 
-		for await (const chunk of response.body) {
-			loaded += chunk.byteLength;
+		const chunkEndTime = performance.now();
 
-			onProgress(performance.now() - startTime);
-		}
+		onChunkProgress(chunk.byteLength, chunkEndTime, chunkStartTime, i++);
 
-		onLoaded();
-
-		const endTime = performance.now();
-
-		return { startTime, endTime };
-	} catch {
-		throw new Error(`Запрос завершился с ошибкой.`);
+		chunkStartTime = chunkEndTime;
 	}
+
+	onFinished(loaded, chunkStartTime, startTime);
 }
 
-for (let i = 0; i < n; i++) {
-	const number = i + 1;
+const columns = {
+	status: 'Статус',
+	speedOrTime: 'Скорость / время'
+};
 
-	try {
-		const { startTime, endTime } = await loadResource(
-			url,
-			(duration) => {
-				// readline.cursorTo(stdout, 0);
-				process.stdout.cursorTo(0);
-				process.stdout.clearLine(0);
-				// rl.write(`Запрос #${number} выполняется со скоростью ${duration.toFixed()}`);
-				// rl.write(`со скоростью ${Math.round(duration)}`);
-				process.stdout.write('Запрос #${number} выполняется со скоростью ' + Math.round(duration).toString());
-			},
-			() => {
-				process.stdout.cursorTo(0);
-				process.stdout.clearLine(0);
-				// readline.cursorTo(stdout, 0);
-				// stdout.cursorTo(0);
-				// stdout.clearLine(0);
-			}
-		);
-		
-		durations.push(endTime - startTime);
+const requestStatuses = {
+	waiting: 'Ожидание...',
+	loading: 'Выполняется...',
+	completed: 'Загрузка завершена',
+	error: 'Завершено с ошибкой'
+};
 
-		const duration = Math.round(durations[i]);
+const requestStatusToTimeFormatMap = (speedOrTime) => ({
+	[requestStatuses.waiting]: '0',
+	[requestStatuses.loading]: `${Math.round((speedOrTime / 1_024))} КБ/с`,
+	[requestStatuses.completed]: `${Math.round(speedOrTime)} мс`,
+	[requestStatuses.error]: 'Нет данных'
+});
 
-		rl.write(`Запрос #${number} успешно выполнен за ${duration} мс.\n`);
-	} catch {
-		rl.write(`Запрос #${number} завершился с ошибкой.`);
-	}
-}
-
-const avgDuration = Math.round(
-	durations.reduce((a, b) => a + b) / durations.length
+const mapToTabularData = (requests) => requests.map(
+	({ status, speedOrTime, size }) => ({
+		[columns.status]: status.padEnd(19),
+		[columns.speedOrTime]: requestStatusToTimeFormatMap(speedOrTime)[status].padStart(14),
+		size
+	})
 );
 
-rl.write(`\nСреднее время загрузки: ${avgDuration} мс.\n`);
+const requests = Array.from({ length: DEFAULT_NUMBER }, () => ({
+	status: requestStatuses.waiting,
+	speedOrTime: null,
+	size: null
+}));
+
+console.clear();
+
+for (let i = 0; i < DEFAULT_NUMBER; i++) {
+	try {
+		await loadResource(
+			url,
+			(bytes, chunkEndTime, chunkStartTime, j) => {
+				requests[i] = {
+					status: requestStatuses.loading,
+					speedOrTime: bytes / ((chunkEndTime - chunkStartTime) / 1_000),
+					size: requests[i].size
+				};
+
+				if (j % (1 / SPEED_REFRESH_RATE) == SPEED_REFRESH_OFFSET) {
+					console.clear();
+					console.table(mapToTabularData(requests), [columns.status, columns.speedOrTime]);
+				}
+			},
+			(loaded, endTime, startTime) => {
+				requests[i] = ({
+					status: requestStatuses.completed,
+					speedOrTime: endTime - startTime,
+					size: loaded
+				});
+			}
+		);
+
+		console.clear();
+		console.table(mapToTabularData(requests), [columns.status, columns.speedOrTime]);
+	} catch {
+		requests[i] = {
+			status: requestStatuses.error,
+			speedOrTime: undefined,
+			size: undefined
+		};
+
+		console.clear();
+		console.table(mapToTabularData(requests), [columns.status, columns.speedOrTime]);
+	}
+}
 
 rl.close();
+
+const avgDuration = Math.round(
+	requests.reduce((a, b) => a + b.speedOrTime, 0) / requests.length
+);
+const sumSize = (requests.map(r => r.size).reduce((a, b) => a + b) / 1_024).toFixed(2);
+const unitSize = (requests[0].size / 1_024).toFixed(2);
+
+console.log(styleText('yellow', `\nСреднее время загрузки: ${avgDuration} мс`));
+console.log(styleText('magenta', `Общий объём файлов: ${sumSize} Килобайт (F * N),`));
+console.log(styleText('magenta', `где F - размер файла (${unitSize} Килобайт), N - количество запросов\n`));
